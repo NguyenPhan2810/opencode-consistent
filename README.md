@@ -27,7 +27,7 @@ This package now carries a V2 entrypoint (`v2.js`) and must be loaded by
 
 ```json
 {
-  "plugins": ["file:///home/nguyen/dev/opencode-consistent"]
+  "plugins": ["file:///home/<you>/.config/opencode/node_modules/opencode-consistent"]
 }
 ```
 
