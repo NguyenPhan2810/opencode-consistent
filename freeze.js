@@ -69,7 +69,9 @@ export function applyDate(system, date) {
 }
 
 export function stateDir() {
-  return process.env.OPENCODE_CONSISTENT_DIR || path.join(os.homedir(), ".local", "state", "opencode", "consistent")
+  if (process.env.OPENCODE_CONSISTENT_DIR) return process.env.OPENCODE_CONSISTENT_DIR
+  const base = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state")
+  return path.join(base, "opencode", "consistent")
 }
 
 function fileFor(sessionID) {

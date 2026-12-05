@@ -386,9 +386,13 @@ export function makeContextHook(ctx, options = {}) {
   // The conversation is kept so a compaction request can be rebuilt from the real history
   // instead of the re-rendered transcript. Capped: one turn of a 1M-token session is a few MB,
   // and past the cap the rewrite simply is not offered (a compaction stays cold, no worse).
+  const configuredMb = options.compactionMaxMb
   const maxChars =
-    Number.isFinite(options.compactionMaxMb) && options.compactionMaxMb > 0
-      ? options.compactionMaxMb * 1024 * 1024
+    configuredMb !== undefined &&
+    configuredMb !== null &&
+    Number.isFinite(Number(configuredMb)) &&
+    Number(configuredMb) >= 0
+      ? Number(configuredMb) * 1024 * 1024
       : 16 * 1024 * 1024
   const waitMs = Number.isFinite(options.waitMs) ? options.waitMs : 5000
   const waitIntervalMs = Number.isFinite(options.waitIntervalMs) ? options.waitIntervalMs : 150

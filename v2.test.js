@@ -166,6 +166,20 @@ const capSnap = loadSnapshot("ses_cap")
 assert.equal(capSnap.compactionMessages, null, "over compactionMaxMb, the conversation is not kept")
 assert.ok(capSnap.compactionChars > 1024, "the size is still recorded")
 
+// --- 1e-bis. compactionMaxMb: 0 disables capture even with rewrite on ------
+const zeroCtx = fakeCtx({ statuses: {}, options: { compactionMaxMb: 0, rewriteCompaction: true } })
+await plugin.setup(zeroCtx)
+await zeroCtx.hooks.context({ sessionID: "ses_zero", system: [envA], messages: [], tools: {} })
+await zeroCtx.hooks.context({
+  sessionID: "ses_zero",
+  system: [envA],
+  messages: [{ role: "user", content: [{ type: "text", text: "x" }] }],
+  tools: {},
+})
+const zeroSnap = loadSnapshot("ses_zero")
+assert.equal(zeroSnap.compactionMessages, null, "0 disables the conversation capture")
+assert.ok(zeroSnap.compactionChars > 0, "its size is still recorded")
+
 // --- 2. a fresh process (service restart) still restores from disk ---------
 const ctx2 = fakeCtx({ statuses: { tmux: { status: "connected" } } })
 await plugin.setup(ctx2, { rewriteCompaction: true })

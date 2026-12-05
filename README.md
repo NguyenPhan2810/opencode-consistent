@@ -44,8 +44,9 @@ A local checkout is a path, and a path must point at the **directory** (not
 `ctx.session.hook("context")` and rewrites `event.system` (the
 assembled SystemPart[] for the outgoing call) so the head of the prompt is
 byte-identical to the session's first turn. Snapshot is one JSON per session under
-`~/.local/state/opencode/consistent/`, so a resumed session — even across an
-OpenCode service restart — keeps the head it was stored under.
+`~/.local/state/opencode/consistent/` (or `$XDG_STATE_HOME/opencode/consistent/`),
+so a resumed session — even across an OpenCode service restart — keeps the head it
+was stored under.
 
 Options (V2 entry object; `freeze` and `mcpWaitMs` also read env):
 
@@ -108,7 +109,7 @@ no-op, and the log's `rendered=0` shows that.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `compactionMaxMb` | `16` | Cap on the conversation kept per session when `rewriteCompaction` is on; past it, no capture and no rewrite. |
+| `compactionMaxMb` | `16` | Cap on the conversation kept per session when `rewriteCompaction` is on; past it, no capture and no rewrite. `0` disables capture. |
 | `rewriteCompaction` | `false` | Only acts when a rendered transcript appears (conversation over the window); a no-op otherwise. The conversation is only captured when this is on. |
 
 With `rewriteCompaction` off (the default), snapshots hold only the frozen head
@@ -159,6 +160,7 @@ the price of a stable prefix, and it is the same choice upstream made in #48777
 (they freeze env/instructions/MCP per session).
 
 Every turn writes one line to `~/.local/state/opencode/opencode-consistent.log`
+(or `$XDG_STATE_HOME/opencode/opencode-consistent.log` when set)
 with the system digest and a per-part diff (`env`, `agents`, `skills`, `mcp`,
 `other`), plus `tools_added`, `tools_dropped`, `tools_readded`, `tools_defs_restored`,
 and `tools_changed_ids`. When a cache miss happens, that line names the component

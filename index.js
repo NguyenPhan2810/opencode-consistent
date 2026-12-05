@@ -1,5 +1,4 @@
 import fs from "node:fs"
-import os from "node:os"
 import path from "node:path"
 import {
   changedPartKeys,
@@ -11,12 +10,13 @@ import {
   peekRecord,
   recordSystemDigest,
   setMcpConnected,
+  stateDir,
 } from "./freeze.js"
 import { connectedNames, hasConnected, isSettled, waitMsFrom, waitUntil, wantedServers } from "./wait.js"
 import { forgetSnapshot, freezeMode, makeContextHook, makeCompactionHook } from "./v2.js"
 
 function logPath() {
-  return path.join(os.homedir(), ".local", "state", "opencode", "opencode-consistent.log")
+  return path.join(path.dirname(stateDir()), "opencode-consistent.log")
 }
 
 /** On by default so an overnight miss is captured. Set OPENCODE_CONSISTENT_LOG=0 to disable. */
