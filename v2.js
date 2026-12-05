@@ -265,6 +265,13 @@ export async function waitForMcp(ctx, { timeoutMs = 5000, intervalMs = 150, slee
   if (!ctx?.mcp?.list) return { ok: true, elapsed: 0, statuses: {} }
   // A zero budget still polls once: it reports the current state without waiting.
   let statuses = await mcpStatus(ctx)
+  // An empty list is either "no MCP servers" or "the registry has not filled
+  // yet". Give it one interval before treating it as settled; a real no-MCP
+  // setup pays that interval once, on the first turn only.
+  if (Object.keys(statuses).length === 0 && timeoutMs > 0) {
+    await nap(Math.min(intervalMs, timeoutMs))
+    statuses = await mcpStatus(ctx)
+  }
   if (settled(statuses)) return { ok: true, elapsed: Date.now() - started, statuses }
   if (timeoutMs <= 0) return { ok: false, elapsed: Date.now() - started, statuses }
   while (Date.now() - started < timeoutMs) {

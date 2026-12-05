@@ -298,6 +298,20 @@ const waitedZero = await waitForMcp(waitCtx, { timeoutMs: 0 })
 assert.equal(waitedZero.ok, true, "a zero budget polls once and sees the connected server")
 assert.equal(waitedZero.statuses.x.status, "connected", "the poll result is returned")
 
+// --- 7a. an empty first poll gets one grace poll before settling ----------
+let gracePolls = 0
+const graceCtx = {
+  mcp: {
+    list: async () => ({
+      data: ++gracePolls === 1 ? [] : [{ name: "x", status: { status: "connected" } }],
+    }),
+  },
+}
+const grace = await waitForMcp(graceCtx, { timeoutMs: 1000, intervalMs: 1, sleep: async () => {} })
+assert.equal(grace.ok, true)
+assert.equal(gracePolls, 2, "an empty first poll is retried once")
+assert.equal(grace.statuses.x.status, "connected")
+
 // --- 7b. image budget: the cut names the prefix break before the engine pays -
 const imagePart = (bytes, name) => ({
   type: "media",
