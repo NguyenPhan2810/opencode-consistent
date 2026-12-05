@@ -3,7 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import plugin from "./index.js"
-import { loadSnapshot, forgetSnapshot, systemText, waitForMcp } from "./v2.js"
+import { imageBudget, loadSnapshot, forgetSnapshot, makeContextHook, systemText, waitForMcp } from "./v2.js"
 
 process.env.OPENCODE_CONSISTENT_LOG = "0"
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-consistent-v2-"))
@@ -105,6 +105,24 @@ await ctx.hooks.context(fourth)
 assert.deepEqual(fourth.tools.read, toolsA.read, "a changed description is restored from the snapshot")
 assert.deepEqual(fourth.tools.bash, toolsA.bash, "a changed input schema is restored from the snapshot")
 assert.equal(Object.keys(fourth.tools).join(","), "read,bash", "the tool order is rebuilt in the snapshot's order")
+
+// --- 1c-bis. the log names the definition that moved ----------------------
+const defsLogs = []
+const defsHook = makeContextHook(fakeCtx(), { log: (line) => defsLogs.push(line) })
+const defsBase = { sessionID: "ses_defs", system: [envA, agentsA], messages: [], tools: { ...toolsA } }
+await defsHook(defsBase)
+const defsMoved = {
+  sessionID: "ses_defs",
+  system: [envA, agentsA],
+  messages: [],
+  tools: { ...toolsA, bash: { description: "run a command (live edit)", input: { type: "object" } } },
+}
+await defsHook(defsMoved)
+assert.deepEqual(defsMoved.tools.bash, toolsA.bash, "the live edit is put back")
+const defsLine = defsLogs.at(-1)
+assert.match(defsLine, /tools_changed=1/, defsLine)
+assert.match(defsLine, /tools_defs_restored=1/, defsLine)
+assert.match(defsLine, /tools_changed_ids=bash/, defsLine)
 
 // --- 1d. a call without the env date (title generation) is ignored --------
 const titleCall = {
@@ -241,6 +259,44 @@ const waitCtx = { mcp: { list: async () => ({ data: [{ name: "x", status: { stat
 const waitedZero = await waitForMcp(waitCtx, { timeoutMs: 0 })
 assert.equal(waitedZero.ok, true, "a zero budget polls once and sees the connected server")
 assert.equal(waitedZero.statuses.x.status, "connected", "the poll result is returned")
+
+// --- 7b. image budget: the cut names the prefix break before the engine pays -
+const imagePart = (bytes, name) => ({
+  type: "media",
+  filename: name,
+  media: { mediaType: "image/png", source: { type: "base64", data: "a".repeat(bytes) } },
+})
+const toolImagePart = (bytes, name) => ({
+  type: "tool-result",
+  result: {
+    type: "content",
+    value: [{ type: "file", uri: "data:image/png;base64," + "a".repeat(bytes), mime: "image/png", name }],
+  },
+})
+const small = imageBudget(
+  [
+    { role: "user", content: [imagePart(20, "a.png")] },
+    { role: "assistant", content: [toolImagePart(20, "b.png")] },
+    { role: "user", content: [imagePart(20, "c.png")] },
+  ],
+  { trigger: 50, target: 20 },
+)
+assert.equal(small.count, 3, "media and tool-result images both count")
+assert.equal(small.bytes, 82, "a tool-result image counts its full data URL, like boundImages")
+assert.equal(small.cut, 2, "oldest two are cut to reach the target")
+assert.equal(small.kept, 20)
+
+const imageMessages = (count) =>
+  Array.from({ length: count }, (_, i) => ({ role: "user", content: [imagePart(9 * 1024 * 1024, `img${i + 1}.png`)] }))
+const imageLogs = []
+const imageHook = makeContextHook(fakeCtx(), { log: (line) => imageLogs.push(line) })
+const imageSystem = () => [envA, agentsA, skillsA]
+await imageHook({ sessionID: "ses_img", system: imageSystem(), tools: { ...toolsA }, messages: imageMessages(1) })
+assert.equal(loadSnapshot("ses_img").imageCut, 0, "9 MiB is under the 25 MiB trigger")
+await imageHook({ sessionID: "ses_img", system: imageSystem(), tools: { ...toolsA }, messages: imageMessages(3) })
+assert.equal(loadSnapshot("ses_img").imageCut, 2, "27 MiB cuts the oldest two down to 9 MiB")
+assert.ok(imageLogs.some((line) => line.includes("WARN image budget cut moved")), imageLogs.join("\n"))
+assert.ok(imageLogs.some((line) => line.includes("cut=0->2")), imageLogs.join("\n"))
 
 // --- 8. cleanup disposes the registration --------------------------------
 await cleanup()

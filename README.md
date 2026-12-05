@@ -10,8 +10,9 @@ cache misses and it recomputes the *entire* prompt: minutes of prefill on a larg
 it happens on `/compact` too. This plugin freezes the head, so the cache keeps hitting.
 
 Measured on a DeepSeek-V4.1 cluster: a **643,411-token `/compact` resumed 641,024
-tokens from cache** and computed 2,387 — instead of prefilling from zero. A tool appearing or
-disappearing mid-session no longer costs the whole conversation either.
+tokens from cache** and computed 2,387 — instead of prefilling from zero. A tool appearing,
+disappearing, or changing its definition mid-session no longer costs the whole conversation
+either.
 
 It is not an engine patch: the client is the only place that can stop moving the head.
 
@@ -44,6 +45,26 @@ Options (plugin object form or env):
 | `freezeTools` | `true` | hold the tool block still: a tool that appears *after* the snapshot is dropped, one that disappears is put back from the snapshot's stored definitions, and one whose description or schema changes is restored to the stored shape. The block keeps the snapshot's order too. A call to a tool that has gone away now fails at the tool instead of costing a full re-prefill. Snapshots made before 0.6.0 have ids only, so definition changes and removals are a no-op for them until the next session. |
 | `mcpWaitMs` | `5000` | wait for MCP servers to settle before the first snapshot (only the first turn) |
 
+### Changed tool definitions
+
+A tool id can stay the same while its definition moves. The real case: `subagent`'s description
+embeds the available-subagent list, so adding or removing an agent rewrites that schema near the end
+of the head. On 2026-12-05, adding a temporary `local-small` agent moved the block at 20,480 tokens;
+the engine could not match anything past the head and re-prefilled **143,941 tokens** of a 164k
+session. Deleting the agent moved it back and the old chain became valid again.
+
+`freezeTools` compares each known tool's `description` and input schema against the snapshot and
+restores the stored shape when they differ — in place, keeping the live handler. The outgoing head
+is byte-identical, so the cached chain survives. The log names the tool before the engine pays:
+
+```
+restore v2 session=ses_… tools_changed=1 tools_defs_restored=1 tools_changed_ids=subagent
+```
+
+Trade-off: the model sees the schema as it was at session start; if the live tool really changed,
+the call fails at the tool (same as a removed tool). Set `freezeTools: false` if a session must
+always see live definitions.
+
 ### Compaction
 
 A compaction request does **not** pass through the `context` hook, so without this plugin its system
@@ -58,7 +79,7 @@ messages since the last turn are computed and the summary is decoded.
 Measured on a real manual compaction (2026-11-08, `ses_e44304e3`): `input` 3,234, `cache.read`
 137,216 — identical to the preceding normal turn (`input` 2,039, `cache.read` 137,216) — against
 579,597 → 0 before the fix. The plugin log line is `compaction session=… head restored=… mismatch=…
-tools_added=… tools_dropped=… tools_readded=… tools_defs_restored=…`.
+tools_added=… tools_dropped=… tools_readded=… tools_defs_restored=… tools_changed_ids=…`.
 
 The conversation itself is only re-rendered upstream when it does **not** fit the model window; when
 that happens the request carries a transcript, not the messages. `rewriteCompaction` (default `false`)
@@ -70,6 +91,43 @@ no-op, and the log's `rendered=0` shows that.
 | `compactionMaxMb` | `16` | Cap on the conversation kept per session for the rewrite; past it, no capture and no rewrite. |
 | `rewriteCompaction` | `false` | Only acts when a rendered transcript appears (conversation over the window); a no-op otherwise. |
 
+### Images
+
+Images are another prefix breaker that the plugin cannot freeze. OpenCode's `boundImages`
+keeps the inline image payload under a **25 MiB trigger** and, when it passes, replaces the
+oldest images with a text note until the kept payload reaches **15 MiB**. The cut only moves
+forward, but every move rewrites the prompt from the first dropped image — on a 350k-token
+screenshot session that is a full re-prefill.
+
+The plugin cannot veto `boundImages` (it runs after the context hook), but it names the move
+in the log before the engine pays for it:
+
+```
+WARN image budget cut moved session=ses_… cut=8->21 images=23 inline_mb=36.9 kept_mb=9.7
+first=coc_after_switch.png — prefix changes at that image; expect a full re-prefill.
+set media.image { auto_resize: true, max_width: 1024, max_height: 1024,
+max_base64_bytes: 262144 } for screenshots (1600/786432 or 1930/1048576 for fine text)
+```
+
+It does **not** change your image settings: the right limit depends on the task. A screenshot
+preset that keeps text and objects readable is ~0.5 MP / ~150 KB per image:
+
+```jsonc
+{
+  "media": {
+    "image": {
+      "auto_resize": true,
+      "max_width": 1024,
+      "max_height": 1024,
+      "max_base64_bytes": 262144
+    }
+  }
+}
+```
+
+The model's vision encoder caps at 1024 tokens per image, one token per 42×42 px (~1.8 MP);
+more pixels are discarded, fewer lose detail. The `min_pixels` floor is ~0.3 MP.
+
 Env fallbacks: `OPENCODE_CONSISTENT_FREEZE`, `OPENCODE_CONSISTENT_MCP_WAIT_MS`.
 
 Trade-off, stated plainly: with `freeze=all`, editing `AGENTS.md` or installing a
@@ -79,8 +137,9 @@ the price of a stable prefix, and it is the same choice upstream made in #48777
 
 Every turn writes one line to `~/.local/state/opencode/opencode-consistent.log`
 with the system digest and a per-part diff (`env`, `agents`, `skills`, `mcp`,
-`other`), plus `tools_added` / `tools_dropped`. When a cache miss happens, that
-line names the component that moved instead of leaving it to forensics.
+`other`), plus `tools_added`, `tools_dropped`, `tools_readded`, `tools_defs_restored`,
+and `tools_changed_ids`. When a cache miss happens, that line names the component
+that moved instead of leaving it to forensics.
 
 ## V1 (1.18.x)
 

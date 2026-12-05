@@ -31,6 +31,71 @@ const DATE_VALUE = /Today's date:\s+([A-Za-z]{3} [A-Za-z]{3} +\d{1,2} \d{4})/
 export const MAX_STATE_FILES = 512
 const TERMINAL = new Set(["connected", "failed", "needs_auth", "needs_client_registration"])
 
+// OpenCode's own inline-image budget (`boundImages`): when the images in the request pass this
+// trigger, it replaces the oldest ones with a text note until the kept payload reaches the target.
+// The plugin cannot veto that (it runs after the context hook), but it can name the cut before the
+// engine pays for it.
+const IMAGE_BYTES_TRIGGER = 25 * 1024 * 1024
+const IMAGE_BYTES_TARGET = 15 * 1024 * 1024
+const IMAGE_LIMITS_HINT =
+  "set media.image { auto_resize: true, max_width: 1024, max_height: 1024, max_base64_bytes: 262144 } for screenshots (1600/786432 or 1930/1048576 for fine text)"
+
+/** Base64 length of one media asset: the same unit `boundImages` counts. */
+function mediaBytes(media) {
+  const source = media?.source
+  if (source?.type === "base64") return String(source.data ?? "").length
+  if (source?.type === "bytes") {
+    const data = source.data
+    return Math.ceil((data?.byteLength ?? data?.length ?? 0) / 3) * 4
+  }
+  return 0
+}
+
+/** Image pieces in one LLM-request part, in conversation order. */
+function imagePieces(part) {
+  if (!part || typeof part !== "object") return []
+  if (part.type === "media") {
+    const mime = String(part.media?.mediaType ?? "")
+    if (!mime.toLowerCase().startsWith("image/")) return []
+    return [{ bytes: mediaBytes(part.media), name: part.filename ?? part.name ?? "", mime }]
+  }
+  if (part.type !== "tool-result" || part.result?.type !== "content") return []
+  const value = Array.isArray(part.result.value) ? part.result.value : []
+  return value
+    .filter((item) => item?.type === "file" && String(item.mime ?? "").toLowerCase().startsWith("image/"))
+    .map((item) => ({ bytes: String(item.uri ?? "").length, name: item.name ?? "", mime: item.mime }))
+}
+
+/**
+ * Mirror OpenCode's `boundImages` budget. `cut` is how many of the oldest images it replaces, so a
+ * change in `cut` is a prefix break at the first changed image. Returns the images in order so the
+ * diagnostic can name that image.
+ */
+export function imageBudget(messages, limits = {}) {
+  const trigger = limits.trigger ?? IMAGE_BYTES_TRIGGER
+  const target = limits.target ?? IMAGE_BYTES_TARGET
+  const images = []
+  if (Array.isArray(messages)) {
+    for (const message of messages) {
+      const content = Array.isArray(message?.content) ? message.content : []
+      for (const part of content) images.push(...imagePieces(part))
+    }
+  }
+  const sizes = images.map((image) => image.bytes)
+  let cut = 0
+  let kept = 0
+  for (const size of sizes) {
+    kept += size
+    if (kept <= trigger) continue
+    while (kept > target) kept -= sizes[cut++]
+  }
+  return { count: images.length, bytes: sizes.reduce((a, b) => a + b, 0), kept, cut, images }
+}
+
+function mb(bytes) {
+  return (bytes / (1024 * 1024)).toFixed(1)
+}
+
 /** A SystemPart is `{ type: "text", text }`; tolerate plain strings. */
 export function partText(part) {
   if (typeof part === "string") return part
@@ -244,7 +309,7 @@ export function freezeHead(event, snap, options = {}) {
   const removed = [...known].filter((id) => !(tools && id in tools))
   let dropped = 0
   let readded = 0
-  let changed = 0
+  const changed = []
   if (tools && freezeTools) {
     if (added.length) {
       for (const id of added) delete tools[id]
@@ -278,7 +343,7 @@ export function freezeHead(event, snap, options = {}) {
         } else {
           tools[id] = clone(frozen)
         }
-        changed += 1
+        changed.push(id)
       }
       // Object key order is part of the serialized block. Rebuild it in the snapshot's
       // order so a tool that was removed and put back does not move to the end.
@@ -336,6 +401,8 @@ export function makeContextHook(ctx, options = {}) {
     const partsNow = partDigests(parts.map(partText))
     const toolsSha = toolsDigest(tools)
     const snap = loadSnapshot(sessionID)
+    const msgs = Array.isArray(event.messages) ? event.messages : null
+    const image = imageBudget(msgs)
 
     if (!snap) {
       const waited = await waitForMcp(ctx, { timeoutMs: waitMs, intervalMs: waitIntervalMs })
@@ -356,13 +423,21 @@ export function makeContextHook(ctx, options = {}) {
         // the head cannot be restored; ids alone can only drop a tool that arrived late.
         toolDefs: clone(tools),
         toolsSha,
+        imageCut: image.cut,
+        imageBytes: image.bytes,
+        imageCount: image.count,
       })
       log(
-        `snapshot v2 session=${short} date=${(date ?? "none").replaceAll(" ", "_")} sha=${sha} parts=${parts.length} bytes=${text.length} tools=${toolIds(tools).length} wait=${waited.ok ? "ok" : "timeout"}/${waited.elapsed}ms connected=${connected || "-"} ` +
+        `snapshot v2 session=${short} date=${(date ?? "none").replaceAll(" ", "_")} sha=${sha} parts=${parts.length} bytes=${text.length} tools=${toolIds(tools).length} wait=${waited.ok ? "ok" : "timeout"}/${waited.elapsed}ms connected=${connected || "-"} images=${image.count} image_mb=${mb(image.bytes)} image_cut=${image.cut} ` +
           Object.keys(partsNow)
             .map((k) => `${k}=${partsNow[k]}`)
             .join(" "),
       )
+      if (image.cut > 0) {
+        log(
+          `WARN image budget already over session=${short} cut=${image.cut}/${image.count} inline_mb=${mb(image.bytes)} kept_mb=${mb(image.kept)} first=${image.images[0]?.name || "#1"} — OpenCode's 25 MiB image budget already replaced old images; the prefix is broken there. ${IMAGE_LIMITS_HINT}`,
+        )
+      }
       return
     }
 
@@ -375,7 +450,6 @@ export function makeContextHook(ctx, options = {}) {
 
     // Keep the conversation this turn carried: a compaction request is built from a re-rendered
     // transcript, so the real history has to come from here. Skipped above the cap.
-    const msgs = Array.isArray(event.messages) ? event.messages : null
     let msgsChars = 0
     let compactionMessages = snap.compactionMessages ?? null
     if (msgs && msgs.length) {
@@ -384,17 +458,30 @@ export function makeContextHook(ctx, options = {}) {
       else compactionMessages = null
     }
 
+    if (Number.isInteger(snap.imageCut) && image.cut !== snap.imageCut) {
+      const first = Math.min(snap.imageCut, image.cut)
+      const where = image.images[first]?.name || `#${first + 1}`
+      const direction = image.cut > snap.imageCut ? "moved" : "moved back"
+      log(
+        `WARN image budget cut ${direction} session=${short} cut=${snap.imageCut}->${image.cut} images=${image.count} inline_mb=${mb(image.bytes)} kept_mb=${mb(image.kept)} first=${where} — prefix changes at that image; expect a full re-prefill. ${IMAGE_LIMITS_HINT}`,
+      )
+    }
+
     saveSnapshot(sessionID, {
       ...snap,
       lastSha: sha,
       lastParts: partsNow,
       compactionMessages,
       compactionChars: msgsChars,
+      imageCut: image.cut,
+      imageBytes: image.bytes,
+      imageCount: image.count,
       restoredAt: Date.now(),
     })
 
+    const changedIds = changed.length > 6 ? `${changed.slice(0, 6).join(",")},+${changed.length - 6}` : changed.join(",") || "-"
     log(
-      `restore v2 session=${short} keys=${Object.keys(event ?? {}).join(",")} mode=${mode} date=${(snap.date ?? "none").replaceAll(" ", "_")} sha=${sha} snap=${snap.sha} prev=${snap.lastSha ?? "-"} vs_snap=${vsSnap.join(",") || "-"} vs_last=${vsLast.join(",") || "-"} parts=${parts.length} bytes=${text.length} restored=${restored} mismatch=${mismatched} tools=${known.size} tools_added=${added.length} tools_dropped=${dropped} tools_removed=${removed.length} tools_readded=${readded} tools_defs_restored=${changed} tools_changed=${toolsSha !== snap.toolsSha ? 1 : 0} msgs=${msgs ? msgs.length : 0} msgs_chars=${msgsChars} kept=${compactionMessages ? 1 : 0} ` +
+      `restore v2 session=${short} keys=${Object.keys(event ?? {}).join(",")} mode=${mode} date=${(snap.date ?? "none").replaceAll(" ", "_")} sha=${sha} snap=${snap.sha} prev=${snap.lastSha ?? "-"} vs_snap=${vsSnap.join(",") || "-"} vs_last=${vsLast.join(",") || "-"} parts=${parts.length} bytes=${text.length} restored=${restored} mismatch=${mismatched} tools=${known.size} tools_added=${added.length} tools_dropped=${dropped} tools_removed=${removed.length} tools_readded=${readded} tools_defs_restored=${changed.length} tools_changed_ids=${changedIds} tools_changed=${toolsSha !== snap.toolsSha ? 1 : 0} msgs=${msgs ? msgs.length : 0} msgs_chars=${msgsChars} kept=${compactionMessages ? 1 : 0} images=${image.count} image_mb=${mb(image.bytes)} image_cut=${image.cut} ` +
         Object.keys(partsNow)
           .map((k) => `${k}=${partsNow[k]}`)
           .join(" "),
@@ -469,7 +556,7 @@ export function makeCompactionHook(ctx, options = {}) {
       log(
         `compaction session=${short} head restored=${head.restored} mismatch=${head.mismatched} ` +
           `tools_added=${head.added.length} tools_dropped=${head.dropped} tools_readded=${head.readded} ` +
-          `tools_defs_restored=${head.changed}`,
+          `tools_defs_restored=${head.changed.length} tools_changed_ids=${head.changed.join(",") || "-"}`,
       )
       // Only a rendered transcript needs the real conversation substituted; when the
       // request already carries the real messages, replacing them would drop anything
