@@ -27,6 +27,10 @@ const envB = ["You are opencode.\n<env>\n  Today's date: Thu Sep 04 2026\n</env>
 resetSnapshots()
 assert.equal(freezeSessionSystem("s1", envA.slice()), "snapshot")
 assert.equal(fs.existsSync(path.join(stateDir(), "s1.json")), true)
+if (process.platform !== "win32") {
+  const mode = fs.statSync(path.join(stateDir(), "s1.json")).mode & 0o777
+  assert.equal(mode & 0o077, 0, "state files are owner-only")
+}
 assert.equal(peekRecord("s1").date, "Wed Sep 03 2026")
 assert.equal(peekRecord("s1").mcp, null)
 

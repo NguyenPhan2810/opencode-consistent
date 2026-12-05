@@ -68,10 +68,6 @@ export function applyDate(system, date) {
   return hit
 }
 
-export function isEnvBearing(system) {
-  return extractDate(system) != null
-}
-
 export function stateDir() {
   return process.env.OPENCODE_CONSISTENT_DIR || path.join(os.homedir(), ".local", "state", "opencode", "consistent")
 }
@@ -133,7 +129,14 @@ export function loadRecord(sessionID) {
 
 export function saveRecord(sessionID, rec) {
   if (!sessionID || !rec?.date) return
-  fs.mkdirSync(stateDir(), { recursive: true })
+  const dir = stateDir()
+  const file = fileFor(sessionID)
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  try {
+    fs.chmodSync(dir, 0o700)
+  } catch {
+    /* an existing state dir may be owned differently; the write still matters */
+  }
   const body = { date: rec.date, savedAt: rec.savedAt ?? Date.now() }
   if (rec.mcp && Array.isArray(rec.mcp.connected)) {
     body.mcp = { connected: rec.mcp.connected.slice() }
@@ -144,7 +147,12 @@ export function saveRecord(sessionID, rec) {
   const lastParts = cloneParts(rec.lastParts)
   if (parts) body.parts = parts
   if (lastParts) body.lastParts = lastParts
-  fs.writeFileSync(fileFor(sessionID), JSON.stringify(body))
+  fs.writeFileSync(file, JSON.stringify(body), { mode: 0o600 })
+  try {
+    fs.chmodSync(file, 0o600)
+  } catch {
+    /* best effort for files created before the mode was set */
+  }
 }
 
 export function forgetDisk(sessionID) {

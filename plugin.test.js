@@ -2,8 +2,12 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { OpencodeConsistentPlugin, loggingEnabled } from "./index.js"
+import entry, { OpencodeConsistentPlugin, loggingEnabled } from "./index.js"
 import { peekRecord, resetSnapshots, forgetSession } from "./freeze.js"
+
+assert.equal(entry.id, "opencode-consistent")
+assert.equal(typeof entry.setup, "function")
+assert.equal(entry.server, OpencodeConsistentPlugin, "the V1 loader reads server() from the same default export")
 
 process.env.OPENCODE_CONSISTENT_LOG = "0"
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-consistent-plugin-"))

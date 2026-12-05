@@ -13,7 +13,7 @@ import {
   setMcpConnected,
 } from "./freeze.js"
 import { connectedNames, hasConnected, isSettled, waitMsFrom, waitUntil, wantedServers } from "./wait.js"
-import { freezeMode, makeContextHook, makeCompactionHook } from "./v2.js"
+import { forgetSnapshot, freezeMode, makeContextHook, makeCompactionHook } from "./v2.js"
 
 function logPath() {
   return path.join(os.homedir(), ".local", "state", "opencode", "opencode-consistent.log")
@@ -29,8 +29,14 @@ export function loggingEnabled() {
 function logRaw(line) {
   if (!loggingEnabled()) return
   try {
-    fs.mkdirSync(path.dirname(logPath()), { recursive: true })
-    fs.appendFileSync(logPath(), `${new Date().toISOString()} ${line}\n`)
+    const file = logPath()
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.appendFileSync(file, `${new Date().toISOString()} ${line}\n`, { mode: 0o600 })
+    try {
+      fs.chmodSync(file, 0o600)
+    } catch {
+      /* best effort; the log holds metadata, not conversation content */
+    }
   } catch {
     /* logging must never break a turn */
   }
@@ -155,8 +161,8 @@ export const OpencodeConsistentPlugin = async (ctx = {}, options = {}) => {
 
 /**
  * V2 entrypoint (OpenCode 2.x). V2 reads the default export's `id` and calls
- * `setup(ctx)`; it ignores `server()`. V1 called the default export as a
- * function, so `server` keeps the old factory reachable for 1.18.x users.
+ * `setup(ctx)`; it ignores `server()`. V1 reads the same object's `server`
+ * function, so one default export carries both entries for 1.18.x and 2.x.
  *
  * Why a separate implementation: V2 removed `experimental.chat.system.transform`.
  * The equivalent lever is `ctx.session.hook("context", event => …)`, whose
@@ -183,6 +189,7 @@ export default {
           ? Math.max(0, Number(opts.mcpWaitIntervalMs))
           : undefined,
       compactionMaxMb: opts.compactionMaxMb,
+      rewriteCompaction: opts.rewriteCompaction === true,
       log: logRaw,
     })
     const registration = await ctx.session.hook("context", (event) => hook(event))
@@ -195,6 +202,22 @@ export default {
       log: logRaw,
     })
     const compactionRegistration = await ctx.session.hook("compaction", (event) => chook(event))
+    // V1 removed a deleted session's snapshot in its event hook; V2 exposes the same
+    // stream, so a deleted session does not leave its head (or captured conversation)
+    // on disk until the prune cap.
+    if (typeof ctx?.event?.subscribe === "function") {
+      void (async () => {
+        try {
+          for await (const event of ctx.event.subscribe({ types: ["session.deleted"] })) {
+            const props = event?.properties ?? {}
+            const id = props.sessionID ?? props.info?.id
+            if (typeof id === "string") forgetSnapshot(id)
+          }
+        } catch {
+          /* the plugin scope closing the stream is not a load failure */
+        }
+      })()
+    }
     logRaw(
       `setup v2 mode=${mode} hook=session.context+session.compaction freezeTools=${opts.freezeTools !== false} rewriteCompaction=${opts.rewriteCompaction === true}`,
     )

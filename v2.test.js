@@ -39,7 +39,8 @@ const toolsA = {
 
 // --- 1. first call snapshots, later calls restore the frozen head ----------
 const ctx = fakeCtx({ statuses: { tmux: { status: "connected" } } })
-const cleanup = await plugin.setup(ctx)
+// Capture is opt-in; enable it here so the compaction tests below have a conversation.
+const cleanup = await plugin.setup(ctx, { rewriteCompaction: true })
 assert.equal(typeof ctx.hooks.context, "function", "setup registers a session context hook")
 
 const first = { sessionID: "ses_v2", system: [envA, agentsA, skillsA], messages: [], tools: { ...toolsA } }
@@ -66,6 +67,20 @@ const snapTurns = loadSnapshot("ses_v2")
 assert.ok(Array.isArray(snapTurns.compactionMessages), "the conversation is kept for a compaction rewrite")
 assert.equal(snapTurns.compactionMessages.length, 2, "both turns stored")
 assert.equal(snapTurns.compactionChars > 0, true, "its size is recorded")
+
+// --- 1a. capture is opt-in: the default setup never persists the conversation ---
+const offCtx = fakeCtx()
+await plugin.setup(offCtx)
+await offCtx.hooks.context({ sessionID: "ses_off", system: [envA], messages: [], tools: {} })
+await offCtx.hooks.context({
+  sessionID: "ses_off",
+  system: [envA],
+  messages: [{ role: "user", content: [{ type: "text", text: "private turn" }] }],
+  tools: {},
+})
+const offSnap = loadSnapshot("ses_off")
+assert.equal(offSnap.compactionMessages, null, "conversation is not stored unless rewriteCompaction is on")
+assert.equal(offSnap.compactionChars, 0, "no capture, no size")
 
 // second call: new date, new skill, an MCP tool that connected late
 const second = {
@@ -138,7 +153,7 @@ await ctx.hooks.context(titleReal)
 assert.ok(loadSnapshot("ses_title"), "the first real turn still snapshots")
 
 // --- 1e. compactionMaxMb caps the stored conversation ---------------------
-const capCtx = fakeCtx({ statuses: {}, options: { compactionMaxMb: 0.001 } })
+const capCtx = fakeCtx({ statuses: {}, options: { compactionMaxMb: 0.001, rewriteCompaction: true } })
 await plugin.setup(capCtx)
 await capCtx.hooks.context({ sessionID: "ses_cap", system: [envA], messages: [], tools: {} })
 await capCtx.hooks.context({
@@ -153,7 +168,7 @@ assert.ok(capSnap.compactionChars > 1024, "the size is still recorded")
 
 // --- 2. a fresh process (service restart) still restores from disk ---------
 const ctx2 = fakeCtx({ statuses: { tmux: { status: "connected" } } })
-await plugin.setup(ctx2)
+await plugin.setup(ctx2, { rewriteCompaction: true })
 const afterRestart = { sessionID: "ses_v2", system: [envB, agentsA, skillsB], messages: [], tools: { ...toolsA } }
 await ctx2.hooks.context(afterRestart)
 assert.ok(systemText(afterRestart.system).includes("Wed Sep 03 2026"), "disk snapshot survives a restart")
@@ -176,6 +191,15 @@ await ctxDate.hooks.context(d2)
 const dateText = systemText(d2.system)
 assert.ok(dateText.includes("Wed Sep 03 2026"), "date-only mode pins the date")
 assert.equal(dateText.includes("Thu Sep 04 2026"), false)
+
+const d3 = {
+  sessionID: "ses_date",
+  system: [envB],
+  messages: [],
+  tools: { late: { description: "late", input: { type: "object" } } },
+}
+await ctxDate.hooks.context(d3)
+assert.equal("late" in d3.tools, false, "date mode still freezes tools unless freezeTools is off")
 
 // --- 5. MCP wait: connecting servers are waited for, then snapshotted ------
 forgetSnapshot("ses_wait")

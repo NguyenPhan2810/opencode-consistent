@@ -188,8 +188,22 @@ function pruneState() {
 export function saveSnapshot(sessionID, snapshot) {
   if (!sessionID) return
   try {
-    fs.mkdirSync(stateDir(), { recursive: true })
-    fs.writeFileSync(fileFor(sessionID), JSON.stringify(snapshot))
+    const dir = stateDir()
+    const file = fileFor(sessionID)
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    try {
+      fs.chmodSync(dir, 0o700)
+    } catch {
+      /* an existing state dir may be owned differently; the write still matters */
+    }
+    // A snapshot can hold AGENTS.md and, with rewriteCompaction on, the conversation.
+    // Keep it owner-only even when the caller's umask is permissive.
+    fs.writeFileSync(file, JSON.stringify(snapshot), { mode: 0o600 })
+    try {
+      fs.chmodSync(file, 0o600)
+    } catch {
+      /* best effort for files created before the mode was set */
+    }
     pruneState()
   } catch {
     /* a failed write only costs the next miss */
@@ -378,6 +392,7 @@ export function makeContextHook(ctx, options = {}) {
       : 16 * 1024 * 1024
   const waitMs = Number.isFinite(options.waitMs) ? options.waitMs : 5000
   const waitIntervalMs = Number.isFinite(options.waitIntervalMs) ? options.waitIntervalMs : 150
+  const capture = options.rewriteCompaction === true
   const log = typeof options.log === "function" ? options.log : () => {}
 
   async function apply(event) {
@@ -450,9 +465,11 @@ export function makeContextHook(ctx, options = {}) {
 
     // Keep the conversation this turn carried: a compaction request is built from a re-rendered
     // transcript, so the real history has to come from here. Skipped above the cap.
+    // The conversation is only worth writing when rewriteCompaction is on; the
+    // compaction hook never reads it otherwise, and one turn of a large session is MBs.
     let msgsChars = 0
-    let compactionMessages = snap.compactionMessages ?? null
-    if (msgs && msgs.length) {
+    let compactionMessages = capture ? (snap.compactionMessages ?? null) : null
+    if (capture && msgs && msgs.length) {
       msgsChars = JSON.stringify(msgs).length
       if (msgsChars <= maxChars) compactionMessages = clone(msgs)
       else compactionMessages = null
