@@ -184,7 +184,7 @@ Upstream: [#32622](https://github.com/anomalyco/opencode/issues/32622) (date in 
 ## Install
 
 Published on npm as `opencode-consistent`. On V2, name the package and let OpenCode
-install it (pin with `opencode-consistent@0.7.1` if you want an exact version):
+install it (pin with `opencode-consistent@0.7.2` if you want an exact version):
 
 ```json
 {
