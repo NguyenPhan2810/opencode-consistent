@@ -18,32 +18,52 @@ It is not an engine patch: the client is the only place that can stop moving the
 
 ## OpenCode V2 (2.x) — the entry that matters now
 
-V2 removed `experimental.chat.system.transform` and **stops loading a plugin whose
-configured path is a file** (`configured plugin path must be a directory`). The old
-`file://…/index.js` entry therefore loaded nothing at all, silently, from 2.x on.
+V2 removed `experimental.chat.system.transform` and **drops a configured path that
+is a file** (`configured plugin path must be a directory`). The old
+`file://…/index.js` entry stopped loading from 2.x on.
 
-This package now carries a V2 entrypoint (`v2.js`) and must be loaded by
-**directory**:
+The package works as an npm plugin; the simplest V2 config names it directly and
+lets OpenCode install it:
 
 ```json
 {
-  "plugins": ["file:///home/<you>/.config/opencode/node_modules/opencode-consistent"]
+  "plugins": ["opencode-consistent"]
 }
 ```
 
-It registers `ctx.session.hook("context")` and rewrites `event.system` (the
+A local checkout is a path, and a path must point at the **directory** (not
+`index.js`):
+
+```json
+{
+  "plugins": ["file:///home/<you>/dev/opencode-consistent"]
+}
+```
+
+`v2.js` holds the V2 hooks behind the same `index.js` entrypoint. It registers
+`ctx.session.hook("context")` and rewrites `event.system` (the
 assembled SystemPart[] for the outgoing call) so the head of the prompt is
 byte-identical to the session's first turn. Snapshot is one JSON per session under
 `~/.local/state/opencode/consistent/`, so a resumed session — even across an
 OpenCode service restart — keeps the head it was stored under.
 
-Options (plugin object form or env):
+Options (V2 entry object; `freeze` and `mcpWaitMs` also read env):
 
 | Option | Default | Meaning |
 |---|---|---|
-| `freeze` | `all` | `all` = env + AGENTS + skills + MCP prose frozen; `date` = old behaviour, only `Today's date` pinned |
-| `freezeTools` | `true` | hold the tool block still: a tool that appears *after* the snapshot is dropped, one that disappears is put back from the snapshot's stored definitions, and one whose description or schema changes is restored to the stored shape. The block keeps the snapshot's order too. A call to a tool that has gone away now fails at the tool instead of costing a full re-prefill. Snapshots made before 0.6.0 have ids only, so definition changes and removals are a no-op for them until the next session. |
-| `mcpWaitMs` | `5000` | wait for MCP servers to settle before the first snapshot (only the first turn) |
+| `freeze` | `all` | `all` = env + AGENTS + skills + MCP prose frozen; `date` = the system head stays live except `Today's date` (tools still follow `freezeTools`) |
+| `freezeTools` | `true` | hold the tool block still: a tool that appears *after* the snapshot is dropped, one that disappears is put back from the snapshot's stored definitions, and one whose description or schema changes is restored to the stored shape. The block keeps the snapshot's order too. A call to a tool that has gone away now fails at the tool instead of costing a full re-prefill. Snapshots made before 0.6.4 have ids only, so definition changes and removals are a no-op for them until the next session. |
+| `mcpWaitMs` | `5000` | wait for MCP servers to settle before the first snapshot (only the first turn); V1 defaults to `15000` |
+
+V2 options live on the entry object; the V1 tuple form does not apply:
+
+```json
+{
+  "plugins": [
+    { "package": "opencode-consistent", "options": { "freezeTools": false } }
+  ]
+}
+```
 
 ### Changed tool definitions
 
@@ -88,16 +108,19 @@ no-op, and the log's `rendered=0` shows that.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `compactionMaxMb` | `16` | Cap on the conversation kept per session for the rewrite; past it, no capture and no rewrite. |
-| `rewriteCompaction` | `false` | Only acts when a rendered transcript appears (conversation over the window); a no-op otherwise. |
+| `compactionMaxMb` | `16` | Cap on the conversation kept per session when `rewriteCompaction` is on; past it, no capture and no rewrite. |
+| `rewriteCompaction` | `false` | Only acts when a rendered transcript appears (conversation over the window); a no-op otherwise. The conversation is only captured when this is on. |
+
+With `rewriteCompaction` off (the default), snapshots hold only the frozen head
+and tool definitions, not the conversation.
 
 ### Images
 
 Images are another prefix breaker that the plugin cannot freeze. OpenCode's `boundImages`
 keeps the inline image payload under a **25 MiB trigger** and, when it passes, replaces the
-oldest images with a text note until the kept payload reaches **15 MiB**. The cut only moves
-forward, but every move rewrites the prompt from the first dropped image — on a 350k-token
-screenshot session that is a full re-prefill.
+oldest images with a text note until the kept payload reaches **15 MiB**. Every move
+rewrites the prompt from the first dropped image — on a 350k-token screenshot session
+that is a full re-prefill.
 
 The plugin cannot veto `boundImages` (it runs after the context hook), but it names the move
 in the log before the engine pays for it:
@@ -158,8 +181,25 @@ Upstream: [#32622](https://github.com/anomalyco/opencode/issues/32622) (date in 
 
 ## Install
 
-Published on npm as `opencode-consistent`. V2 loads plugins by **directory**, so install it
-into your OpenCode config directory and point at the package directory:
+Published on npm as `opencode-consistent`. On V2, name the package and let OpenCode
+install it (pin with `opencode-consistent@0.7.0` if you want an exact version):
+
+```json
+{
+  "plugins": ["opencode-consistent"]
+}
+```
+
+For a local checkout, point at its directory — a path must be a directory, not a file:
+
+```json
+{
+  "plugins": ["file:///home/<you>/dev/opencode-consistent"]
+}
+```
+
+If you prefer the package inside the config directory, install it there and point at
+that directory:
 
 ```bash
 cd ~/.config/opencode && npm i opencode-consistent
@@ -171,8 +211,6 @@ cd ~/.config/opencode && npm i opencode-consistent
 }
 ```
 
-A clone works the same way — point at its directory (`file:///home/<you>/dev/opencode-consistent`).
-
 On V1, name the package instead and put it **last** in the list:
 
 ```json
@@ -181,7 +219,7 @@ On V1, name the package instead and put it **last** in the list:
 }
 ```
 
-Optional wait budget (milliseconds). Default `15000`. `0` polls once and does not block.
+Optional V1 wait budget (milliseconds). Default `15000` (V2 defaults to `5000`). `0` polls once and does not block.
 
 ```json
 {

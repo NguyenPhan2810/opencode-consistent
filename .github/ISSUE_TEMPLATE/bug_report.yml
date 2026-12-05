@@ -18,7 +18,7 @@ body:
     id: plugin-version
     attributes:
       label: opencode-consistent version
-      placeholder: 0.6.2
+      placeholder: 0.7.x
     validations:
       required: true
   - type: textarea
