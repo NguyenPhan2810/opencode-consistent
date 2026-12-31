@@ -326,33 +326,33 @@ export function freezeHead(event, snap, options = {}) {
   const tools = event?.tools && typeof event.tools === "object" ? event.tools : null
   const idsNow = toolIds(tools)
   const known = new Set(snap?.tools ?? [])
+  const defs = snap?.toolDefs && typeof snap.toolDefs === "object" ? snap.toolDefs : null
   const added = idsNow.filter((id) => !known.has(id))
   const removed = [...known].filter((id) => !(tools && id in tools))
   let dropped = 0
   let readded = 0
+  const readdedIds = []
   const changed = []
   if (tools && freezeTools) {
+    // Definitions the runtime handed this hook are copied objects; OpenCode maps a hook's
+    // edited definition back to its live tool by object identity, or by key name when the
+    // name is a live tool. A removed tool's name has no live definition, so putting a fresh
+    // clone under its key is silently dropped from the request (OpenCode 2.7.0). Keep the
+    // identity object of a live definition as a carrier instead: move that live tool to a
+    // fresh object (resolved by its live name) and let the restored tool borrow its identity.
+    // Calls to the restored name are rejected by the execute.before guard in index.js; the
+    // carrier tool itself still runs normally under its own name.
+    const addedValues = added.map((id) => [id, tools[id]])
     if (added.length) {
       for (const id of added) delete tools[id]
       dropped = added.length
     }
-    // A tool that went away (an MCP server disconnecting, a preset switching) shrinks the
-    // array and moves the head just as an addition does. Put its stored definition back so
-    // the block stays byte-identical: a call to it now fails at the tool, which is cheaper
-    // than losing the whole conversation's prefix to a re-prefill.
-    if (removed.length && snap.toolDefs && typeof snap.toolDefs === "object") {
-      for (const id of removed) {
-        if (!(id in snap.toolDefs)) continue
-        tools[id] = clone(snap.toolDefs[id])
-        readded += 1
-      }
-    }
     // A tool that stays but whose description or schema changes (an MCP server restarting
     // with a new shape, a preset reloading) moves the same block. Restore the stored fields
     // in place, keeping the live handler and any non-JSON fields on the entry.
-    if (snap.toolDefs && typeof snap.toolDefs === "object") {
+    if (defs) {
       for (const id of toolIds(tools)) {
-        const frozen = snap.toolDefs[id]
+        const frozen = defs[id]
         const live = tools[id]
         if (!frozen || !live) continue
         const descriptionChanged = String(live.description ?? "") !== String(frozen.description ?? "")
@@ -366,9 +366,50 @@ export function freezeHead(event, snap, options = {}) {
         }
         changed.push(id)
       }
-      // Object key order is part of the serialized block. Rebuild it in the snapshot's
-      // order so a tool that was removed and put back does not move to the end.
-      const order = Object.keys(snap.toolDefs)
+    }
+    // A tool that went away (an MCP server disconnecting, a preset switching, or a built-in
+    // removed by an OpenCode upgrade) shrinks the block and moves the head. Put its stored
+    // definition back byte-identically: a call to it fails at the tool (the guard), which is
+    // cheaper than losing the whole conversation's prefix to a re-prefill.
+    if (removed.length && defs) {
+      const carriers = addedValues
+        .map(([, value]) => value)
+        .filter((value) => value && typeof value === "object")
+      const liveCarriers = toolIds(tools).filter(
+        (id) => id in defs && tools[id] && typeof tools[id] === "object",
+      )
+      for (const id of removed) {
+        const frozen = defs[id]
+        if (!frozen) continue
+        let carrier = carriers.shift()
+        if (!carrier) {
+          const carrierId = liveCarriers.shift()
+          if (carrierId !== undefined) {
+            const original = tools[carrierId]
+            // The carrier tool keeps its own name, and `byName` matches it, so a plain copy
+            // continues to resolve; only its identity object moves to the restored tool.
+            tools[carrierId] = clone(original)
+            carrier = original
+          }
+        }
+        if (carrier) {
+          carrier.description = frozen.description
+          carrier.input = clone(frozen.input ?? {})
+          tools[id] = carrier
+        } else {
+          // No live definition to carry identity (e.g. a compaction event with an empty
+          // tool snapshot). Keep the old behaviour; a runtime with no live tools cannot
+          // serialize any tool block anyway.
+          tools[id] = clone(frozen)
+        }
+        readded += 1
+        readdedIds.push(id)
+      }
+    }
+    // Object key order is part of the serialized block. Rebuild it in the snapshot's
+    // order so a tool that was removed and put back does not move to the end.
+    if (defs) {
+      const order = Object.keys(defs)
       if (order.length) {
         const rebuilt = {}
         for (const id of order) if (id in tools) rebuilt[id] = tools[id]
@@ -378,7 +419,7 @@ export function freezeHead(event, snap, options = {}) {
       }
     }
   }
-  return { restored, mismatched, known, added, removed, dropped, readded, changed }
+  return { restored, mismatched, known, added, removed, dropped, readded, readdedIds, changed }
 }
 
 // ---------------------------------------------------------------- the hook
@@ -469,10 +510,11 @@ export function makeContextHook(ctx, options = {}) {
 
     const vsSnap = changedPartKeys(snap.parts, partsNow)
     const vsLast = changedPartKeys(snap.lastParts ?? snap.parts, partsNow)
-    const { restored, mismatched, known, added, removed, dropped, readded, changed } = freezeHead(event, snap, {
+    const { restored, mismatched, known, added, removed, dropped, readded, readdedIds, changed } = freezeHead(event, snap, {
       mode,
       freezeTools,
     })
+    if (typeof options.onResurrected === "function") options.onResurrected(sessionID, readdedIds)
 
     // Keep the conversation this turn carried: a compaction request is built from a re-rendered
     // transcript, so the real history has to come from here. Skipped above the cap.
@@ -504,12 +546,13 @@ export function makeContextHook(ctx, options = {}) {
       imageCut: image.cut,
       imageBytes: image.bytes,
       imageCount: image.count,
+      missingTools: readdedIds,
       restoredAt: Date.now(),
     })
 
     const changedIds = changed.length > 6 ? `${changed.slice(0, 6).join(",")},+${changed.length - 6}` : changed.join(",") || "-"
     log(
-      `restore v2 session=${short} keys=${Object.keys(event ?? {}).join(",")} mode=${mode} date=${(snap.date ?? "none").replaceAll(" ", "_")} sha=${sha} snap=${snap.sha} prev=${snap.lastSha ?? "-"} vs_snap=${vsSnap.join(",") || "-"} vs_last=${vsLast.join(",") || "-"} parts=${parts.length} bytes=${text.length} restored=${restored} mismatch=${mismatched} tools=${known.size} tools_added=${added.length} tools_dropped=${dropped} tools_removed=${removed.length} tools_readded=${readded} tools_defs_restored=${changed.length} tools_changed_ids=${changedIds} tools_changed=${toolsSha !== snap.toolsSha ? 1 : 0} msgs=${msgs ? msgs.length : 0} msgs_chars=${msgsChars} kept=${compactionMessages ? 1 : 0} images=${image.count} image_mb=${mb(image.bytes)} image_cut=${image.cut} ` +
+      `restore v2 session=${short} keys=${Object.keys(event ?? {}).join(",")} mode=${mode} date=${(snap.date ?? "none").replaceAll(" ", "_")} sha=${sha} snap=${snap.sha} prev=${snap.lastSha ?? "-"} vs_snap=${vsSnap.join(",") || "-"} vs_last=${vsLast.join(",") || "-"} parts=${parts.length} bytes=${text.length} restored=${restored} mismatch=${mismatched} tools=${known.size} tools_added=${added.length} tools_dropped=${dropped} tools_removed=${removed.length} tools_readded=${readded} tools_readded_ids=${readdedIds.join(",") || "-"} tools_defs_restored=${changed.length} tools_changed_ids=${changedIds} tools_changed=${toolsSha !== snap.toolsSha ? 1 : 0} msgs=${msgs ? msgs.length : 0} msgs_chars=${msgsChars} kept=${compactionMessages ? 1 : 0} images=${image.count} image_mb=${mb(image.bytes)} image_cut=${image.cut} ` +
         Object.keys(partsNow)
           .map((k) => `${k}=${partsNow[k]}`)
           .join(" "),
@@ -581,9 +624,11 @@ export function makeCompactionHook(ctx, options = {}) {
       // The same head the session's own turns went out under. Without this the compaction request
       // starts with the live system block and shares nothing with the cached prefix.
       const head = freezeHead(event, snap, { mode, freezeTools })
+      if (typeof options.onResurrected === "function") options.onResurrected(event?.sessionID, head.readdedIds)
       log(
         `compaction session=${short} head restored=${head.restored} mismatch=${head.mismatched} ` +
           `tools_added=${head.added.length} tools_dropped=${head.dropped} tools_readded=${head.readded} ` +
+          `tools_readded_ids=${head.readdedIds.join(",") || "-"} ` +
           `tools_defs_restored=${head.changed.length} tools_changed_ids=${head.changed.join(",") || "-"}`,
       )
       // Only a rendered transcript needs the real conversation substituted; when the

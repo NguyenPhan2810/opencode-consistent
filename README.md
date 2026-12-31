@@ -53,7 +53,7 @@ Options (V2 entry object; `freeze` and `mcpWaitMs` also read env):
 | Option | Default | Meaning |
 |---|---|---|
 | `freeze` | `all` | `all` = env + AGENTS + skills + MCP prose frozen; `date` = the system head stays live except `Today's date` (tools still follow `freezeTools`) |
-| `freezeTools` | `true` | hold the tool block still: a tool that appears *after* the snapshot is dropped, one that disappears is put back from the snapshot's stored definitions, and one whose description or schema changes is restored to the stored shape. The block keeps the snapshot's order too. A call to a tool that has gone away now fails at the tool instead of costing a full re-prefill. Snapshots made before 0.6.4 have ids only, so definition changes and removals are a no-op for them until the next session. |
+| `freezeTools` | `true` | hold the tool block still: a tool that appears *after* the snapshot is dropped, one that disappears is put back from the snapshot's stored definitions, and one whose description or schema changes is restored to the stored shape. The block keeps the snapshot's order too. A call to a tool that has gone away now fails at the tool instead of costing a full re-prefill. Works on OpenCode 2.7.0, which drops a removed tool if the hook inserts a fresh definition (see below). Snapshots made before 0.6.4 have ids only, so definition changes and removals are a no-op for them until the next session. |
 | `mcpWaitMs` | `5000` | wait for MCP servers to settle before the first snapshot (only the first turn); V1 defaults to `15000` |
 
 V2 options live on the entry object; the V1 tuple form does not apply:
@@ -86,6 +86,22 @@ Trade-off: the model sees the schema as it was at session start; if the live too
 the call fails at the tool (same as a removed tool). Set `freezeTools: false` if a session must
 always see live definitions.
 
+### Tool removed by an OpenCode upgrade
+
+OpenCode 2.7.0 removed the built-in `webfetch` tool. A session that started before the upgrade
+still has `webfetch` in its frozen head, so dropping it moves the tool block and re-prefills the whole
+conversation. `freezeTools` already restores it from the snapshot, but OpenCode 2.7.0's
+`model-request` matches hook tool definitions back to live tools by object identity (or live tool
+name) and silently drops a restored tool whose name no longer exists upstream.
+
+The plugin now lends the restored definition the identity object of a live definition (moving that
+live tool to a fresh object, which still resolves by its live name) and rejects execution of the
+restored name with a `Tool.Error` via a `ctx.tool.hook("execute.before")` guard, so the call fails
+at the tool instead of running the carrier's handler. The restored names are logged as
+`tools_readded_ids=…` and saved in the session snapshot as `missingTools` so the guard survives a
+service restart. New sessions adopt whatever tools the running OpenCode provides; existing sessions
+keep the tool block they were cached under.
+
 ### Compaction
 
 A compaction request does **not** pass through the `context` hook, so without this plugin its system
@@ -100,7 +116,7 @@ messages since the last turn are computed and the summary is decoded.
 Measured on a real manual compaction (2026-11-08, `ses_e44304e3`): `input` 3,234, `cache.read`
 137,216 — identical to the preceding normal turn (`input` 2,039, `cache.read` 137,216) — against
 579,597 → 0 before the fix. The plugin log line is `compaction session=… head restored=… mismatch=…
-tools_added=… tools_dropped=… tools_readded=… tools_defs_restored=… tools_changed_ids=…`.
+tools_added=… tools_dropped=… tools_readded=… tools_readded_ids=… tools_defs_restored=… tools_changed_ids=…`.
 
 The conversation itself is only re-rendered upstream when it does **not** fit the model window; when
 that happens the request carries a transcript, not the messages. `rewriteCompaction` (default `false`)
@@ -162,7 +178,7 @@ the price of a stable prefix, and it is the same choice upstream made in #48777
 Every turn writes one line to `~/.local/state/opencode/opencode-consistent.log`
 (or `$XDG_STATE_HOME/opencode/opencode-consistent.log` when set)
 with the system digest and a per-part diff (`env`, `agents`, `skills`, `mcp`,
-`other`), plus `tools_added`, `tools_dropped`, `tools_readded`, `tools_defs_restored`,
+`other`), plus `tools_added`, `tools_dropped`, `tools_readded`, `tools_readded_ids`, `tools_defs_restored`,
 and `tools_changed_ids`. When a cache miss happens, that line names the component
 that moved instead of leaving it to forensics.
 
@@ -184,7 +200,7 @@ Upstream: [#32622](https://github.com/anomalyco/opencode/issues/32622) (date in 
 ## Install
 
 Published on npm as `opencode-consistent`. On V2, name the package and let OpenCode
-install it (pin with `opencode-consistent@0.7.2` if you want an exact version):
+install it (pin with `opencode-consistent@0.7.3` if you want an exact version):
 
 ```json
 {

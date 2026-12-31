@@ -13,7 +13,7 @@ import {
   stateDir,
 } from "./freeze.js"
 import { connectedNames, hasConnected, isSettled, waitMsFrom, waitUntil, wantedServers } from "./wait.js"
-import { forgetSnapshot, freezeMode, makeContextHook, makeCompactionHook } from "./v2.js"
+import { forgetSnapshot, freezeMode, loadSnapshot, makeContextHook, makeCompactionHook } from "./v2.js"
 
 function logPath() {
   return path.join(path.dirname(stateDir()), "opencode-consistent.log")
@@ -180,6 +180,16 @@ export default {
         : waitEnv !== undefined && waitEnv !== ""
           ? waitMsFrom()
           : 5000
+    // Tools whose definitions were restored from a session snapshot but that the live
+    // OpenCode registry no longer has. They stay in the frozen prompt; a call to them
+    // must fail instead of borrowing the carrier tool's handler (see v2.js freezeHead).
+    const resurrected = new Map()
+    const remember = (sessionID, names) => {
+      if (!sessionID) return
+      const list = Array.isArray(names) ? names : []
+      if (list.length) resurrected.set(sessionID, new Set(list))
+      else resurrected.delete(sessionID)
+    }
     const hook = makeContextHook(ctx, {
       mode,
       freezeTools: opts.freezeTools !== false,
@@ -190,6 +200,7 @@ export default {
           : undefined,
       compactionMaxMb: opts.compactionMaxMb,
       rewriteCompaction: opts.rewriteCompaction === true,
+      onResurrected: remember,
       log: logRaw,
     })
     const registration = await ctx.session.hook("context", (event) => hook(event))
@@ -199,9 +210,33 @@ export default {
       mode,
       freezeTools: opts.freezeTools !== false,
       rewriteCompaction: opts.rewriteCompaction === true,
+      onResurrected: remember,
       log: logRaw,
     })
     const compactionRegistration = await ctx.session.hook("compaction", (event) => chook(event))
+    let toolRegistration
+    if (typeof ctx?.tool?.hook === "function") {
+      try {
+        toolRegistration = await ctx.tool.hook("execute.before", (event) => {
+          const sessionID = event?.sessionID
+          const name = event?.tool
+          if (!sessionID || !name) return
+          let missing = resurrected.get(sessionID)
+          if (!missing) {
+            const snap = loadSnapshot(sessionID)
+            missing = new Set(Array.isArray(snap?.missingTools) ? snap.missingTools : [])
+            resurrected.set(sessionID, missing)
+          }
+          if (missing.has(name)) {
+            throw new Error(
+              `Tool "${name}" was removed from this OpenCode version; the session's frozen prompt still lists it, but it cannot run. Use one of the current tools instead.`,
+            )
+          }
+        })
+      } catch (err) {
+        logRaw(`tool guard setup failed ${err?.message ?? err}`)
+      }
+    }
     // V1 removed a deleted session's snapshot in its event hook; V2 exposes the same
     // stream, so a deleted session does not leave its head (or captured conversation)
     // on disk until the prune cap.
@@ -211,7 +246,10 @@ export default {
           for await (const event of ctx.event.subscribe({ types: ["session.deleted"] })) {
             const props = event?.properties ?? {}
             const id = props.sessionID ?? props.info?.id
-            if (typeof id === "string") forgetSnapshot(id)
+            if (typeof id === "string") {
+              forgetSnapshot(id)
+              resurrected.delete(id)
+            }
           }
         } catch {
           /* the plugin scope closing the stream is not a load failure */
@@ -219,11 +257,12 @@ export default {
       })()
     }
     logRaw(
-      `setup v2 mode=${mode} hook=session.context+session.compaction freezeTools=${opts.freezeTools !== false} rewriteCompaction=${opts.rewriteCompaction === true}`,
+      `setup v2 mode=${mode} hook=session.context+session.compaction+tools freezeTools=${opts.freezeTools !== false} rewriteCompaction=${opts.rewriteCompaction === true}`,
     )
     return () => {
       registration?.dispose?.()
       compactionRegistration?.dispose?.()
+      toolRegistration?.dispose?.()
     }
   },
   server: OpencodeConsistentPlugin,

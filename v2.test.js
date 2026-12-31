@@ -22,6 +22,12 @@ function fakeCtx({ statuses = {}, options = {} } = {}) {
         return { dispose: async () => delete hooks[name] }
       },
     },
+    tool: {
+      hook: async (name, callback) => {
+        hooks["tool:" + name] = callback
+        return { dispose: async () => delete hooks["tool:" + name] }
+      },
+    },
     hooks,
   }
 }
@@ -36,6 +42,11 @@ const toolsA = {
   read: { description: "read a file", input: { type: "object" } },
   bash: { description: "run a command", input: { type: "object" } },
 }
+// Each event gets fresh definition objects. OpenCode's hook event hands out per-request
+// copies; freezeHead may reuse the identity object of a live definition as a carrier for a
+// restored one, so sharing fixtures would leak that mutation into the test itself.
+const fresh = (value) => JSON.parse(JSON.stringify(value))
+const makeTools = (defs) => Object.fromEntries(Object.entries(defs).map(([id, def]) => [id, fresh(def)]))
 
 // --- 1. first call snapshots, later calls restore the frozen head ----------
 const ctx = fakeCtx({ statuses: { tmux: { status: "connected" } } })
@@ -43,7 +54,7 @@ const ctx = fakeCtx({ statuses: { tmux: { status: "connected" } } })
 const cleanup = await plugin.setup(ctx, { rewriteCompaction: true })
 assert.equal(typeof ctx.hooks.context, "function", "setup registers a session context hook")
 
-const first = { sessionID: "ses_v2", system: [envA, agentsA, skillsA], messages: [], tools: { ...toolsA } }
+const first = { sessionID: "ses_v2", system: [envA, agentsA, skillsA], messages: [], tools: makeTools(toolsA) }
 const t0 = Date.now()
 await ctx.hooks.context(first)
 assert.ok(Date.now() - t0 < 1000, "connected MCP servers must not stall the first turn")
@@ -60,7 +71,7 @@ const withTurns = {
     { role: "user", content: [{ type: "text", text: "make a RingBuffer" }] },
     { role: "assistant", content: [{ type: "text", text: "here it is " + "detail ".repeat(400) }] },
   ],
-  tools: { ...toolsA },
+  tools: makeTools(toolsA),
 }
 await ctx.hooks.context(withTurns)
 const snapTurns = loadSnapshot("ses_v2")
@@ -87,7 +98,7 @@ const second = {
   sessionID: "ses_v2",
   system: [envB, agentsA, skillsB],
   messages: [],
-  tools: { ...toolsA, late_tool: { description: "connected late", input: { type: "object" } } },
+  tools: { ...makeTools(toolsA), late_tool: { description: "connected late", input: { type: "object" } } },
 }
 await ctx.hooks.context(second)
 const restoredText = systemText(second.system)
@@ -103,7 +114,7 @@ const third = {
   sessionID: "ses_v2",
   system: [envB, agentsA, skillsB],
   messages: [],
-  tools: { read: toolsA.read }, // bash went away (an MCP server or preset dropped it)
+  tools: { read: fresh(toolsA.read) }, // bash went away (an MCP server or preset dropped it)
 }
 await ctx.hooks.context(third)
 assert.ok("bash" in third.tools, "a tool that went away is restored from the snapshot")
@@ -115,7 +126,7 @@ const changedDefs = {
   bash: { description: "run a command", input: { type: "object", properties: { cmd: { type: "string" } } } },
   read: { description: "CHANGED read", input: { type: "object" } },
 }
-const fourth = { sessionID: "ses_v2", system: [envB, agentsA, skillsB], messages: [], tools: { ...changedDefs } }
+const fourth = { sessionID: "ses_v2", system: [envB, agentsA, skillsB], messages: [], tools: makeTools(changedDefs) }
 await ctx.hooks.context(fourth)
 assert.deepEqual(fourth.tools.read, toolsA.read, "a changed description is restored from the snapshot")
 assert.deepEqual(fourth.tools.bash, toolsA.bash, "a changed input schema is restored from the snapshot")
@@ -124,7 +135,7 @@ assert.equal(Object.keys(fourth.tools).join(","), "read,bash", "the tool order i
 // --- 1c-bis. the log names the definition that moved ----------------------
 const defsLogs = []
 const defsHook = makeContextHook(fakeCtx(), { log: (line) => defsLogs.push(line) })
-const defsBase = { sessionID: "ses_defs", system: [envA, agentsA], messages: [], tools: { ...toolsA } }
+const defsBase = { sessionID: "ses_defs", system: [envA, agentsA], messages: [], tools: makeTools(toolsA) }
 await defsHook(defsBase)
 const defsMoved = {
   sessionID: "ses_defs",
@@ -183,12 +194,12 @@ assert.ok(zeroSnap.compactionChars > 0, "its size is still recorded")
 // --- 2. a fresh process (service restart) still restores from disk ---------
 const ctx2 = fakeCtx({ statuses: { tmux: { status: "connected" } } })
 await plugin.setup(ctx2, { rewriteCompaction: true })
-const afterRestart = { sessionID: "ses_v2", system: [envB, agentsA, skillsB], messages: [], tools: { ...toolsA } }
+const afterRestart = { sessionID: "ses_v2", system: [envB, agentsA, skillsB], messages: [], tools: makeTools(toolsA) }
 await ctx2.hooks.context(afterRestart)
 assert.ok(systemText(afterRestart.system).includes("Wed Sep 03 2026"), "disk snapshot survives a restart")
 
 // --- 3. parts appended by the runtime stay (tail change, head intact) ------
-const withExtra = { sessionID: "ses_v2", system: [envB, agentsA, skillsB, { type: "text", text: "NEW: mid-session note" }], messages: [], tools: { ...toolsA } }
+const withExtra = { sessionID: "ses_v2", system: [envB, agentsA, skillsB, { type: "text", text: "NEW: mid-session note" }], messages: [], tools: makeTools(toolsA) }
 await ctx2.hooks.context(withExtra)
 assert.ok(systemText(withExtra.system).includes("Wed Sep 03 2026"), "head still frozen with an extra part")
 assert.ok(systemText(withExtra.system).includes("NEW: mid-session note"), "appended part is kept, not swallowed")
@@ -262,7 +273,7 @@ const realEvent = {
     { role: "user", content: [{ type: "text", text: "the real question" }] },
     { role: "assistant", content: [{ type: "text", text: "the real answer" }] },
   ],
-  tools: { read: { description: "read a file", input: { type: "object" } }, extra: { description: "late tool", input: {} } },
+  tools: { ...makeTools({ read: toolsA.read }), extra: { description: "late tool", input: {} } },
 }
 const realBefore = JSON.stringify(realEvent.messages)
 await compactReal(realEvent)
@@ -343,16 +354,71 @@ const imageMessages = (count) =>
 const imageLogs = []
 const imageHook = makeContextHook(fakeCtx(), { log: (line) => imageLogs.push(line) })
 const imageSystem = () => [envA, agentsA, skillsA]
-await imageHook({ sessionID: "ses_img", system: imageSystem(), tools: { ...toolsA }, messages: imageMessages(1) })
+await imageHook({ sessionID: "ses_img", system: imageSystem(), tools: makeTools(toolsA), messages: imageMessages(1) })
 assert.equal(loadSnapshot("ses_img").imageCut, 0, "9 MiB is under the 25 MiB trigger")
-await imageHook({ sessionID: "ses_img", system: imageSystem(), tools: { ...toolsA }, messages: imageMessages(3) })
+await imageHook({ sessionID: "ses_img", system: imageSystem(), tools: makeTools(toolsA), messages: imageMessages(3) })
 assert.equal(loadSnapshot("ses_img").imageCut, 2, "27 MiB cuts the oldest two down to 9 MiB")
 assert.ok(imageLogs.some((line) => line.includes("WARN image budget cut moved")), imageLogs.join("\n"))
 assert.ok(imageLogs.some((line) => line.includes("cut=0->2")), imageLogs.join("\n"))
 
+// --- 9. a tool removed by an OpenCode upgrade survives 2.7.0 tool resolution -------
+forgetSnapshot("ses_upgrade")
+const ctxUp = fakeCtx({})
+await plugin.setup(ctxUp)
+await ctxUp.hooks.context({
+  sessionID: "ses_upgrade",
+  system: [envA],
+  messages: [],
+  tools: makeTools(toolsA),
+})
+// OpenCode 2.7.0 model-request.ts hands the hook fresh `{description, input}` copies and
+// maps the hook's output back to the live tool by object identity, falling back to the
+// key name for tools still in the live definitions. `bash` is gone upstream; `read` changed.
+const liveDefs = [{ name: "read", description: "CHANGED live read", inputSchema: { type: "object", properties: {} } }]
+const given = new Map(liveDefs.map((t) => [{ description: t.description, input: fresh(t.inputSchema) }, t]))
+const byName = new Map(liveDefs.map((t) => [t.name, t]))
+const liveEvent = {
+  sessionID: "ses_upgrade",
+  system: [envB],
+  messages: [],
+  tools: Object.fromEntries(Array.from(given, ([d, t]) => [t.name, d])),
+}
+await ctxUp.hooks.context(liveEvent)
+const hooked = new Map(
+  Object.entries(liveEvent.tools).flatMap(([name, d]) => {
+    const t = given.get(d) ?? byName.get(name)
+    return t ? [[name, { ...t, description: d.description, inputSchema: d.input }]] : []
+  }),
+)
+assert.deepEqual([...hooked.keys()].sort().join(","), "bash,read", "the restored tool is not dropped by 2.7.0 resolution")
+assert.equal(hooked.get("bash").description, toolsA.bash.description, "restored description reaches the request")
+assert.deepEqual(hooked.get("bash").inputSchema, toolsA.bash.input, "restored schema reaches the request")
+assert.equal(hooked.get("read").description, toolsA.read.description, "changed live tool restored through name lookup")
+assert.deepEqual(hooked.get("read").inputSchema, toolsA.read.input, "its schema is restored too")
+assert.deepEqual(loadSnapshot("ses_upgrade").missingTools, ["bash"], "restored names persisted for the execution guard")
+assert.equal(typeof ctxUp.hooks["tool:execute.before"], "function", "setup registers the execute.before guard")
+assert.throws(
+  () => ctxUp.hooks["tool:execute.before"]({ sessionID: "ses_upgrade", tool: "bash", input: {} }),
+  /removed from this OpenCode version/,
+  "a call to the restored gone tool fails instead of running the carrier tool",
+)
+assert.doesNotThrow(
+  () => ctxUp.hooks["tool:execute.before"]({ sessionID: "ses_upgrade", tool: "read", input: {} }),
+  "the carrier's own tool still runs",
+)
+// After a service restart the guard reads the persisted list before the next context hook.
+const ctxUpRestart = fakeCtx({})
+await plugin.setup(ctxUpRestart)
+assert.throws(
+  () => ctxUpRestart.hooks["tool:execute.before"]({ sessionID: "ses_upgrade", tool: "bash", input: {} }),
+  /removed from this OpenCode version/,
+  "the guard survives a restart",
+)
+
 // --- 8. cleanup disposes the registration --------------------------------
 await cleanup()
 assert.equal(ctx.hooks.context, undefined, "cleanup disposes the hook")
+assert.equal(ctx.hooks["tool:execute.before"], undefined, "cleanup disposes the tool guard")
 
 fs.rmSync(dir, { recursive: true, force: true })
 console.log("ok v2")
